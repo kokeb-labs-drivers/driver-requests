@@ -118,7 +118,8 @@ python3 tools/triage/triage.py --event path/to/issues-event.json --dry-run
 A dry run reads public data from the GitHub API and prints the labels and comment it would write.
 Contributions follow the organisation's
 [contributing guide](https://github.com/kokeb-labs-drivers/.github/blob/main/CONTRIBUTING.md); every commit is
-signed off (`git commit -s`). Conduct: [code of conduct](CODE_OF_CONDUCT.md). Contact: <kokeblabs@gmail.com>.
+signed off (`git commit -s`). Conduct: [code of conduct](CODE_OF_CONDUCT.md). Contact:
+[GitHub Discussions](https://github.com/kokeb-labs/.github/discussions).
 
 ## Licence
 
