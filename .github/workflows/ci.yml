@@ -49,27 +49,11 @@ jobs:
   dco:
     name: DCO
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Every commit is signed off by its author
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          bad=0
-          for c in $(git rev-list --no-merges "$BASE..$HEAD"); do
-            author="$(git log -1 --format='%an <%ae>' "$c")"
-            if ! git log -1 --format='%B' "$c" | grep -qiF "Signed-off-by: $author"; then
-              echo "::error::$(git log -1 --format='%h %s' "$c") has no 'Signed-off-by: $author'"
-              bad=1
-            fi
-          done
-          exit "$bad"
+    # Outside contributors sign off; the organisation's own people (OWNER, MEMBER, N3b3x) do not.
+    uses: kokeb-labs/ci-tools/.github/workflows/dco.yml@6e1a2c05bdfca17691e7f8ae9861b75cada52d9e  # v1.33.0
+    permissions:
+      contents: read
+      pull-requests: read
 
   gate:
     name: gate
