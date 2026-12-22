@@ -8,4 +8,4 @@ contact_links:
     about: Open the issue in that driver's own repository, where its bug form asks for the version and the port.
   - name: Security vulnerability
     url: https://github.com/kokeb-labs-drivers/.github/blob/main/SECURITY.md
-    about: Report privately through a GitHub security advisory or by email. Do not open a public issue.
+    about: Report privately through a GitHub security advisory. Do not open a public issue.
