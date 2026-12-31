@@ -31,6 +31,7 @@ HERE = Path(__file__).resolve().parent
 VENDORS_FILE = HERE / "vendors.txt"
 
 MARKER = "<!-- driver-requests-triage -->"
+CLEAN_COMMENT = MARKER + "\nNothing to fix.\n\nThis comment is updated when the issue is edited."
 NO_RESPONSE = "_No response_"
 MAX_BODY = 65536          # GitHub's own issue body limit; anything longer is not a form
 MAX_FIELD = 4000
@@ -481,8 +482,8 @@ class GitHub:
                 if isinstance(c, dict) and MARKER in str(c.get("body", ""))
                 and str((c.get("user") or {}).get("type", "")) == "Bot"]
         if mine:
-            if body is None:
-                return
+            # An earlier comment may list problems that are fixed now: say so instead of leaving it.
+            body = body or CLEAN_COMMENT
             if mine[0].get("body") != body:
                 self.write("PATCH", f"/repos/{repo}/issues/comments/{int(mine[0]['id'])}", {"body": body})
         elif body is not None:
