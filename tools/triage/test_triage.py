@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -329,6 +332,183 @@ class TriageRun(unittest.TestCase):
             path = Path(tmp) / "event.json"
             path.write_text(json.dumps(self.event(driver_body(), labels=("bug",))), encoding="utf-8")
             self.assertEqual(t.main(["--event", str(path), "--dry-run"]), 0)
+
+
+class CommentIsKeptCurrent(unittest.TestCase):
+    def run_with_comment(self, old, body):
+        gh = FakeGitHub(comments=[{"id": 99, "body": old, "user": {"type": "Bot"}}])
+        t.triage({"issue": {"number": 7, "state": "open", "body": body,
+                            "labels": [{"name": "driver-request"}]}}, gh, "o/r", "o", VENDORS, log=lambda _m: None)
+        return [(m, p, pl) for m, p, pl in gh.writes if "comments" in p]
+
+    def test_fixed_issue_replaces_the_stale_problem_list(self):
+        writes = self.run_with_comment(t.MARKER + "\n- Please tick the confirmation boxes", driver_body())
+        self.assertEqual(writes, [("PATCH", "/repos/o/r/issues/comments/99", {"body": t.CLEAN_COMMENT})])
+
+    def test_unchanged_comment_is_not_rewritten(self):
+        self.assertEqual(self.run_with_comment(t.CLEAN_COMMENT, driver_body()), [])
+
+    def test_clean_new_issue_gets_no_comment(self):
+        gh = FakeGitHub()
+        gh.upsert_comment("o/r", 7, None)
+        self.assertEqual(gh.writes, [])
+
+
+class Response:
+    def __init__(self, raw):
+        self.raw = raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def read(self):
+        return self.raw
+
+
+class Client(unittest.TestCase):
+    def call(self, raw=b'{"a": 1}', token="tok", **kw):
+        seen = []
+
+        def urlopen(req, timeout):
+            seen.append((req, timeout))
+            return Response(raw)
+
+        gh = t.GitHub(token, "https://api.example/", log=lambda _m: None)
+        with mock.patch.object(t.urllib.request, "urlopen", urlopen):
+            result = gh.write(**kw) if kw else gh.get("/x")
+        return result, seen[0]
+
+    def test_get_sends_the_api_headers_and_token(self):
+        result, (req, timeout) = self.call()
+        self.assertEqual(result, {"a": 1})
+        self.assertEqual((req.full_url, req.get_method(), req.data, timeout), ("https://api.example/x", "GET", None, 30))
+        self.assertEqual({k.lower(): v for k, v in req.header_items()},
+                         {"accept": "application/vnd.github+json", "x-github-api-version": "2022-11-28",
+                          "authorization": "Bearer tok"})
+
+    def test_write_sends_json_and_accepts_an_empty_reply(self):
+        result, (req, _) = self.call(raw=b"", token="", method="POST", path="/p", payload={"labels": ["a"]})
+        self.assertIsNone(result)
+        self.assertEqual(json.loads(req.data.decode()), {"labels": ["a"]})
+        self.assertEqual(req.get_header("Content-type"), "application/json")
+        self.assertIsNone(req.get_header("Authorization"))
+
+    def test_only_https(self):
+        with self.assertRaises(ValueError):
+            t.GitHub("tok", "http://api.example")
+
+    def test_dry_run_logs_and_sends_nothing(self):
+        lines = []
+        gh = t.GitHub("", dry_run=True, log=lines.append)
+        with mock.patch.object(t.urllib.request, "urlopen", side_effect=AssertionError):
+            self.assertIsNone(gh.write("POST", "/p", {"body": "x"}))
+        self.assertEqual(lines[0], "would POST /p")
+        self.assertEqual(json.loads(lines[1]), {"body": "x"})
+
+    def test_missing_label_is_fine_other_errors_are_not(self):
+        for code, raises in ((404, False), (403, True)):
+            gh = t.GitHub("", log=lambda _m: None)
+            error = t.urllib.error.HTTPError("u", code, "m", None, None)
+            with mock.patch.object(t.urllib.request, "urlopen", side_effect=error):
+                if raises:
+                    with self.assertRaises(t.urllib.error.HTTPError):
+                        gh.remove_label("o/r", 1, "chip:A/B")
+                else:
+                    gh.remove_label("o/r", 1, "chip:A/B")
+            error.close()
+
+    def test_reads_ask_for_the_right_things(self):
+        paths = []
+        replies = [[{"number": 1}, {"number": 2, "pull_request": {}}, "junk"], [{}] * 100, [{"name": "a"}], None]
+        gh = t.GitHub("")
+        gh.get = lambda path: paths.append(path) or replies.pop(0)
+        self.assertEqual(gh.issues_with_label("o/r", "chip:X"), [{"number": 1}])
+        self.assertEqual(len(gh.org_repos("o")), 101)
+        self.assertEqual(gh.comments("o/r", 3), [])
+        self.assertEqual(paths, ["/repos/o/r/issues?labels=chip%3AX&state=all&per_page=100",
+                                 "/orgs/o/repos?type=public&per_page=100&page=1",
+                                 "/orgs/o/repos?type=public&per_page=100&page=2",
+                                 "/repos/o/r/issues/3/comments?per_page=100"])
+
+
+class Limits(unittest.TestCase):
+    def test_part_length(self):
+        self.assertEqual(t.normalise_part("AB " + "x" * 61), "AB")
+        self.assertIsNone(t.normalise_part("AB " + "x" * 62))
+        self.assertEqual(t.normalise_part("TMP117._-"), "TMP117")
+
+    def test_link_length(self):
+        link = "https://ti.com/" + "a" * (2000 - len("https://ti.com/"))
+        self.assertIsNone(t.check_datasheet_url(link, VENDORS))
+        self.assertIsNotNone(t.check_datasheet_url(link + "a", VENDORS))
+
+    def test_link_reasons(self):
+        for url, reason in (("https://ti.com:99999/x", "not a valid URL"), ("https://user@ti.com/x", "credentials"),
+                            ("https://10.0.0.1/x", "not a vendor domain"), ("https:///x", "not a vendor domain")):
+            self.assertIn(reason, t.check_datasheet_url(url, ["0.1"]), url)
+
+    def test_documents_name_the_bad_line_and_stop_at_the_limit(self):
+        ok = "https://ti.com/a"
+        self.assertEqual(t.check_documents(f"{ok}\nhttp://ti.com/b", VENDORS), "not an https link (line 2)")
+        self.assertIsNone(t.check_documents("\n".join([ok] * 10 + ["junk"]), VENDORS))
+        self.assertIsNotNone(t.check_documents("\n".join([ok] * 9 + ["junk"]), VENDORS))
+
+    def test_prior_links(self):
+        self.assertIsNone(t.check_prior("https://example.org:443/x"))
+        for line in ("https://[x", "https://example.org:444/x",
+                     "https://github.com/user-attachments/files/1/a.zip"):
+            self.assertIsNotNone(t.check_prior(line), line)
+
+    def test_repo_matching_needs_enough_characters(self):
+        self.assertIsNone(t.repo_matches_part("driver-ax", "AB"))
+        self.assertEqual(t.repo_matches_part("driver-abc", "ABC"), "exact")
+        self.assertIsNone(t.repo_matches_part("driver-abc", "ABCD"))
+        self.assertEqual(t.repo_matches_part("driver-abcd", "ABCDE"), "prefix")
+
+
+class Erratum(unittest.TestCase):
+    BODY = ("### Driver repository\n\n{driver}\n\n### Part number\n\nBMP581\n\n### Vendor errata link\n\n"
+            "{link}\n\n### Confirmation\n\n- [X] ok\n")
+
+    def plan(self, driver="driver-bmp581", link="_No response_"):
+        return t.plan_issue(t.KIND_ERRATUM, self.BODY.format(driver=driver, link=link), [], VENDORS)
+
+    def test_driver_name_and_vendor_link_are_checked(self):
+        self.assertEqual(self.plan().notes, [])
+        self.assertIn("needs-info", self.plan(driver="bmp581").add_labels)
+        bad = self.plan(link="http://ti.com/x")
+        self.assertEqual(bad.notes, ["Vendor errata link: not an https link."])
+        self.assertEqual(bad.add_labels, ["chip:BMP581"])
+
+    def test_comment_names_the_repository_it_moves_to(self):
+        gh = FakeGitHub(repos=[{"name": "driver-bmp581", "html_url": "u1"},
+                               {"name": "driver-other", "html_url": "u2"}])
+        t.triage({"issue": {"number": 7, "state": "open", "body": self.BODY.format(driver="driver-bmp581", link=""),
+                            "labels": [{"name": "erratum"}]}}, gh, "o/r", "o", VENDORS, log=lambda _m: None)
+        comment = gh.writes[-1][2]["body"]
+        self.assertIn("moves this erratum to [driver-bmp581](u1)", comment)
+        self.assertNotIn("u2", comment)
+        self.assertNotIn("may cover it", comment)
+
+
+class CommandLine(unittest.TestCase):
+    def run_main(self, env, *extra):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "event.json"
+            path.write_text(json.dumps({"issue": {}}), encoding="utf-8")
+            with mock.patch.dict(t.os.environ, env, clear=True), contextlib.redirect_stderr(io.StringIO()), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                return t.main(["--event", str(path), *extra])
+
+    def test_exit_codes(self):
+        self.assertEqual(self.run_main({"GITHUB_TOKEN": "x"}), 0)
+        self.assertEqual(self.run_main({}), 2)
+        self.assertEqual(self.run_main({}, "--dry-run"), 0)
+        self.assertEqual(self.run_main({"GITHUB_REPOSITORY": "no-slash", "GITHUB_TOKEN": "x"}), 2)
+        self.assertEqual(self.run_main({"GITHUB_REPOSITORY_OWNER": "a b", "GITHUB_TOKEN": "x"}), 2)
 
 
 class Workflow(unittest.TestCase):
